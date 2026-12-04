@@ -1,4 +1,5 @@
-"""VAIDER-mask engine v0.3. No GUI, no network. Standard library + pydicom + numpy.
+"""VAIDER-mask engine. No GUI, no network. Standard library + pydicom + numpy (ultrasound mode also needs the pixel decoders
+pylibjpeg / Pillow for compressed images; masking itself is in us_mask.py).
 
 Input: one DICOM file, or a folder tree. Pinnacle-style patient folders (dicom_output_N + rtstruct_N.dcm, ImageSet_N.DICOM
 reference copies) are understood; any other layout is grouped by DICOM series.
@@ -17,8 +18,9 @@ from pathlib import Path
 import numpy as np
 import pydicom
 from pydicom.uid import UID
+import us_mask
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 MIN_SHIFT = 30                     # date shift per animal is 30..364 days, never small enough to line up with the real dates
 STUDY_REF_CLASSES = {"1.2.840.10008.3.1.2.3.1", "1.2.840.10008.3.1.2.3.2", "1.2.840.10008.3.1.2.3.3"}  # detached study / study component mgmt
 
@@ -50,8 +52,11 @@ class Options:
     no_ce: bool = False                # dataset has no contrast-enhanced scans
     ce_report: str = ""                # optional set_ce_contour_report.txt
     operator: str = ""
-    image_type: str = "ct"             # ct (CT / MR / radiotherapy scan sets) | xray (radiographs: DX, CR, ...)
+    image_type: str = "ct"             # ct (CT / MR / radiotherapy scan sets) | xray (radiographs: DX, CR, ...) | us (ultrasound)
     skip_burned_in: bool = True        # X-ray: do not write images whose BurnedInAnnotation is YES
+    us_mask: str = "scan_only"         # ultrasound: scan_only (black out everything outside the scan) | top_banner (only the band above it)
+    us_margin: int = 0                 # ultrasound: pixels added around (positive) or trimmed off (negative) the kept scan area
+    us_previews: bool = True           # ultrasound: write a PNG of every masked image to <out>/US_QC_PREVIEWS for visual review
 
 OWNER = ["ResponsiblePerson","ResponsiblePersonRole","ResponsibleOrganization","PatientAddress","PatientTelephoneNumbers",
          "PatientMotherBirthName","PatientBirthName","OtherPatientIDs","OtherPatientNames","OtherPatientIDsSequence",
@@ -76,6 +81,11 @@ TEXT_VR = {"LO","SH","ST","LT","UT","PN","UC"}
 # Fields that are never text-redacted and never searched for leftovers (names we assign, and structure names).
 NO_REDACT = {"PatientName","PatientID","ReferringPhysicianName","InstitutionName","ROIName","ROIObservationLabel"}
 XRAY_MODS = {"DX", "CR", "RG", "IO", "PX"}   # digital radiography, computed radiography, radiographic imaging, intra-oral (dental), panoramic
+US_MODS = {"US", "IVUS"}                     # ultrasound, intravascular ultrasound
+MODE_MODS = {"xray": XRAY_MODS, "us": US_MODS}
+MODE_NAME = {"ct": "CT", "xray": "X-ray", "us": "Ultrasound"}
+# Always removed: a thumbnail of the original image, with any burned-in text in it (PS3.15 Basic Profile: remove)
+ALWAYS_REMOVE = ["IconImageSequence"]
 # X-ray only: device and location tags that name the room, plate, detector or schedule (removed with "station" details)
 XRAY_REMOVE = ["PlateID", "CassetteID", "DetectorID", "PerformedStationName", "PerformedStationAETitle", "PerformedLocation",
                "ScheduledStationName", "ScheduledStationAETitle", "ScheduledProcedureStepLocation", "RequestingService"]
@@ -121,7 +131,10 @@ def validate(o):
     if not re.fullmatch(r"[A-Za-z0-9]+", o.id_prefix): raise ValueError("ID prefix: letters and digits only.")
     if o.date_mode not in ("shift", "remove", "keep"): raise ValueError("Bad date mode.")
     if o.orientation not in ("audit", "fill", "fill_fix"): raise ValueError("Bad orientation mode.")
-    if o.image_type not in ("ct", "xray"): raise ValueError("Image type must be ct or xray.")
+    if o.image_type not in ("ct", "xray", "us"): raise ValueError("Image type must be ct, xray or us.")
+    if o.us_mask not in ("scan_only", "top_banner"): raise ValueError("Ultrasound masking must be scan_only or top_banner.")
+    try: o.us_margin = int(o.us_margin or 0)
+    except Exception: raise ValueError("Ultrasound edge margin must be a whole number of pixels.")
     try: o.min_slices = max(0, int(o.min_slices))
     except Exception: raise ValueError("Minimum slice positions must be a whole number.")
     if str(o.ce_report).strip() and not Path(o.ce_report).expanduser().is_file(): raise ValueError("CE report file not found.")
@@ -333,7 +346,9 @@ def scan(o, progress=lambda *a: None, cancel=None):
         e["screenshot"] = str(ds.get("SOPClassUID", "")).startswith("1.2.840.10008.5.1.4.1.1.7") or "SCREEN SAVE" in [str(x).upper() for x in (ds.get("ImageType", []) or [])]
         e.update(study=str(ds.get("StudyInstanceUID", "")), view=str(ds.get("ViewPosition", "") or "").strip(),
                  body=str(ds.get("BodyPartExamined", "") or "").strip(), lat=str(ds.get("ImageLaterality", "") or ds.get("Laterality", "") or "").strip(),
-                 burned_tag=str(ds.get("BurnedInAnnotation", "") or "").strip().upper(), has_pixels=present(ds, "Rows"))
+                 burned_tag=str(ds.get("BurnedInAnnotation", "") or "").strip().upper(), has_pixels=present(ds, "Rows"),
+                 us_regions="SequenceOfUltrasoundRegions" in ds, nframes=int(ds.get("NumberOfFrames", 1) or 1) if str(ds.get("NumberOfFrames", "1")).strip().isdigit() else 1,
+                 compressed=str(getattr(getattr(ds, "file_meta", None), "TransferSyntaxUID", "") or "") not in ("", "1.2.840.10008.1.2", "1.2.840.10008.1.2.1", "1.2.840.10008.1.2.2"))
         e["ce"] = bool(str(ds.get("ContrastBolusAgent", "")).strip() or str(ds.get("ContrastBolusVolume", "")).strip() or str(ds.get("ContrastBolusRoute", "")).strip())
         if mod in AUX:
             e["refs"] = image_refs(ds)
@@ -362,9 +377,11 @@ def scan(o, progress=lambda *a: None, cancel=None):
 
     ce_rep = parse_ce_report(o.ce_report) if str(o.ce_report).strip() else {}
     other_types = 0
-    if o.image_type == "xray":                       # X-ray mode: radiographs only; CT, MR, RT objects, reports and presentation states are skipped
-        other_types = sum(1 for e in entries if e["mod"] not in XRAY_MODS)
-        entries = [e for e in entries if e["mod"] in XRAY_MODS]
+    study_mode = o.image_type in MODE_MODS
+    if study_mode:                                   # X-ray / ultrasound mode: only that kind of image; CT, MR, RT objects, reports, presentation states are skipped
+        mods = MODE_MODS[o.image_type]
+        other_types = sum(1 for e in entries if e["mod"] not in mods)
+        entries = [e for e in entries if e["mod"] in mods]
         for e in entries: e["pidx"] = None
     img_key = {}; sop_key = {}
     for e in entries:
@@ -391,7 +408,7 @@ def scan(o, progress=lambda *a: None, cancel=None):
         groups = {}
         for e in lst:
             if e["mod"] in AUX: continue
-            if o.image_type == "xray": gk = ("X", e["study"] or e["sop"])   # one set per radiographic study (all views together)
+            if study_mode: gk = ("X", e["study"] or e["sop"])   # one set per radiographic / ultrasound study (all views together)
             else: gk = ("P", e["pf"], e["pidx"]) if e["pidx"] is not None else ("S", e["series"] or e["sop"])
             groups.setdefault(gk, []).append(e)
         sets = {gk: dict(gk=gk, images=imgs, aux=[], pf=imgs[0]["pf"], pidx=imgs[0]["pidx"]) for gk, imgs in groups.items()}
@@ -422,6 +439,7 @@ def scan(o, progress=lambda *a: None, cancel=None):
             s["key"] = f"{s['pf']}|dicom_output_{s['pidx']}" if gk[0] == "P" else (f"{pid}|{gk[1]}" if gk[0] == "S" else (f"{pid}|study|{gk[1]}" if gk[0] == "X" else f"{pid}|aux"))
             s["label"] = f"dicom_output_{s['pidx']}" if gk[0] == "P" else (gk[1] if gk[0] in ("S", "X") else "aux-only")
             if o.image_type == "xray": qc_xray(o, s)
+            elif o.image_type == "us": qc_us(o, s)
             else: qc_set(o, s, refhdrs, ce_rep)
             slist.append(s)
         patients.append(dict(pid=lst[0]["pid"], pkey=pid, src=lst[0]["src"], pfs={e["pf"] for e in lst}, sets=slist, tokens=set().union(*[e["tokens"] for e in lst])))
@@ -436,6 +454,13 @@ def scan(o, progress=lambda *a: None, cancel=None):
                     screenshots_skipped=sum(st.get("screens_skipped", 0) for p in patients for st in p["sets"]),
                     burned_in_tag_missing=sum(1 for e in kept if not e["burned_tag"]),
                     views=dict(Counter(e["view"] or "not recorded" for e in kept)), body_parts=dict(Counter(e["body"] or "not recorded" for e in kept)))
+    if o.image_type == "us":
+        kept = [e for p in patients for st in p["keep"] for e in st["images"]]
+        summ.update(other_types_skipped=other_types, images=len(entries), images_kept=len(kept), us_mask=o.us_mask,
+                    with_us_regions=sum(1 for e in kept if e["us_regions"]), cine_loops=sum(1 for e in kept if e["nframes"] > 1),
+                    frames=sum(e["nframes"] for e in kept), compressed=sum(1 for e in kept if e["compressed"]),
+                    secondary_capture=sum(1 for e in kept if e["screenshot"]), burned_in_marked=sum(1 for e in kept if e["burned"]),
+                    body_parts=dict(Counter(e["body"] or "not recorded" for e in kept)))
     return dict(patients=patients, skipped=skipped, imageset_files=len(reffiles), nfiles=len(files)), summ
 
 def interp_ipp(imgs, log):
@@ -549,6 +574,18 @@ def qc_xray(o, s):
              region=";".join(sorted({e["body"] for e in imgs if e["body"]})), orient="", orient_action="", ce="", ce_src="",
              reasons=reasons, **{"pass": not reasons})
 
+def qc_us(o, s):
+    """Ultrasound images nearly always carry burned-in text, so every image is masked when it is written (us_mask.py). Secondary
+    captures are not dropped here: many scanners save ordinary images that way. Any image, screenshot or not, whose scan area
+    cannot be found (a measurement or report page, for example) is not written; that is decided while writing."""
+    imgs = sorted(s["images"], key=lambda e: (e["inst"] is None, e["inst"] or 0, str(e["path"])))
+    reasons = []
+    if not imgs: reasons.append("no images")
+    if any(not e["has_pixels"] for e in imgs): reasons.append("image without pixel data")
+    s.update(images=imgs, order=imgs, screens_skipped=0, burned_skipped=0, fills="", n_images=len(imgs), n_distinct=0, for_consistent=True,
+             frame_match="", refs_found="", n_rois=0, region=";".join(sorted({e["body"] for e in imgs if e["body"]})), orient="", orient_action="",
+             ce="", ce_src="", reasons=reasons, **{"pass": not reasons})
+
 def summarize(o, entries, patients, skipped, nref, nfiles):
     sets = [s for p in patients for s in p["sets"]]
     cnt = lambda it: dict(Counter(x for x in it if x))
@@ -598,6 +635,9 @@ IH = ["file", "new_patient_id", "new_set", "modality", "series_description", "st
 DH = ["new_patient_id", "new_set", "modalities", "n_images", "n_distinct_slice_positions", "slice_thickness", "rows", "columns", "species", "breed", "sex", "neutered", "age",
       "anatomical_region", "contoured_rois", "ce_status", "ce_source", "orientation_status", "orientation_action", "frame_match", "structure_refs_found", "tags_filled", "qc_pass", "qc_notes", "burned_in_flag"]
 
+UH = ["new_patient_id", "new_study", "modalities", "n_images", "n_frames", "body_parts", "species", "breed", "sex", "neutered", "age", "mask_mode",
+      "mask_methods", "images_not_written_scan_area_not_found", "images_marked_burned_in_in_source", "qc_pass", "qc_notes"]
+
 XH = ["new_patient_id", "new_study", "modalities", "n_images", "views", "body_parts", "laterality", "species", "breed", "sex", "neutered", "age",
       "burned_in_images_skipped", "screenshots_skipped", "images_without_burned_in_tag", "qc_pass", "qc_notes"]
 
@@ -614,10 +654,16 @@ def run(o, progress=lambda *a: None, cancel=None):
     pats = [p for p in plan["patients"] if p["keep"]]
     if not pats:
         why = "; ".join(f"{k} ({v})" for k, v in (summary.get("excluded_reasons") or {}).items()) or "no DICOM image sets were found"
+        mods = summary.get("modalities") or {}; tot = sum(mods.values())
+        looks = {t: sum(v for k, v in mods.items() if k in m) * 2 > tot for t, m in MODE_MODS.items()}
         if o.image_type == "xray" and not summary.get("images"):
             why = f"no radiographs (DX, CR) were found; {summary.get('other_types_skipped', 0)} other DICOM file(s) were skipped. For CT or radiotherapy data choose CT in section 0"
-        elif o.image_type == "ct" and sum(v for k, v in (summary.get("modalities") or {}).items() if k in XRAY_MODS) * 2 > sum((summary.get("modalities") or {}).values()):
+        elif o.image_type == "us" and not summary.get("images"):
+            why = f"no ultrasound images (US) were found; {summary.get('other_types_skipped', 0)} other DICOM file(s) were skipped. Choose CT or X-ray in section 0 for other data"
+        elif o.image_type == "ct" and looks["xray"]:
             why = "these look like radiographs (X-rays). Choose X-ray in section 0"
+        elif o.image_type == "ct" and looks["us"]:
+            why = "these look like ultrasound images. Choose Ultrasound in section 0"
         raise NothingToWrite(f"Nothing was written. Reasons: {why}. Scroll down for the scan table.", summary)
     xw.mkdir(parents=True, exist_ok=True); data.mkdir(parents=True, exist_ok=True)
     secf = xw / "deid_secret.bin"; secret = secf.read_bytes() if secf.exists() else secrets.token_bytes(32)
@@ -639,7 +685,9 @@ def run(o, progress=lambda *a: None, cancel=None):
                 rs = dict(set_key=s["key"], new_PatientID=r["new_PatientID"], new_set=k, original_patient_folder=s["pf"], original_set_label=s["label"])
                 S[s["key"]] = rs
             s["x"] = rs
-    xray = o.image_type == "xray"
+    xray, us = o.image_type == "xray", o.image_type == "us"
+    study_mode = o.image_type in MODE_MODS
+    qc_dir = out / "US_QC_PREVIEWS"
     cache = {}
     def new_uid(u):
         if u not in cache: cache[u] = str(UID("2.25." + str(int(hmac.new(secret, str(u).encode(), hashlib.sha256).hexdigest()[:30], 16))))
@@ -651,9 +699,11 @@ def run(o, progress=lambda *a: None, cancel=None):
     if o.remove_birthdate: remove += BIRTH
     if o.remove_other_ids: remove += OTHER_IDS
     if not o.keep_vet_descriptors: remove += VET
-    if o.image_type == "xray" and o.remove_station: remove += XRAY_REMOVE
+    if study_mode and o.remove_station: remove += XRAY_REMOVE
+    remove += ALWAYS_REMOVE
     nfile = sum(len(s["images"]) + len(s["aux"]) for p in pats for s in p["keep"]); total = nfile * 2; done = 0
     C = dict(files_written=0, duplicates_skipped=0, private_removed=0, text_redactions=0, orientation_labels_fixed=0, tags_filled_files=0, errors=0)
+    if us: C.update(us_images_masked=0, us_frames_masked=0, us_scan_area_not_found=0, us_masked_area_not_black=0, us_previews_written=0)
     index_rows, set_rows, file_rows, rep_rows, pixh, errors = [], [], [], [], {}, []
     ok_sets = []; src_refs = set()
     src_sops = {e["sop"] for p in plan["patients"] for s in p["sets"] for e in s["images"] + s["aux"]}
@@ -662,7 +712,8 @@ def run(o, progress=lambda *a: None, cancel=None):
             r = p["x"]; rx = make_rx(p["tokens"]) if o.redact_text else None; staff = {}; seen = set()
             offset = int(r["date_offset_days"]); nid, nname = r["new_PatientID"], r["new_PatientName"]
             for s in p["keep"]:
-                sd = f"{'study' if xray else 'set'}_{int(s['x']['new_set']):02d}"; groups = {}
+                sd = f"{'study' if study_mode else 'set'}_{int(s['x']['new_set']):02d}"; groups = {}
+                s_methods, s_notfound, s_frames = Counter(), 0, 0
                 for e in s["order"] or s["images"]: groups.setdefault(e["mod"], []).append(e)
                 for a in sorted(s["aux"], key=lambda a: (a["mod"], str(a["path"]))): groups.setdefault(a["mod"], []).append(a)
                 written = Counter()
@@ -676,6 +727,14 @@ def run(o, progress=lambda *a: None, cancel=None):
                             seen.add(e["sop"])
                             ds = pydicom.dcmread(e["path"], force=e["forced"])
                             before = hashlib.sha256(ds.PixelData).hexdigest() if "PixelData" in ds else ""
+                            keep = None
+                            if us:                                    # burned-in text: mask the pixels first, from the scan area
+                                method, keep, nfr = us_mask.mask_dataset(ds, o.us_mask, o.us_margin)
+                                if keep is None:
+                                    C["us_scan_area_not_found"] += 1; s_notfound += 1; continue
+                                s_methods[method] += 1; s_frames += nfr; C["us_images_masked"] += 1; C["us_frames_masked"] += nfr
+                                before = hashlib.sha256(ds.PixelData).hexdigest()   # from now on the masked pixels must stay exactly as masked
+                                if o.us_mask == "scan_only": ds.BurnedInAnnotation = "NO"
                             src_refs.update(image_refs(ds))
                             osop = str(ds.get("SOPInstanceUID", ""))
                             if e["filled"]:
@@ -733,6 +792,11 @@ def run(o, progress=lambda *a: None, cancel=None):
                             ds.file_meta = new_file_meta(ds); ds.preamble = b"\0" * 128   # fresh header: nothing carried over from the source
                             dest.parent.mkdir(parents=True, exist_ok=True); ds.save_as(dest, enforce_file_format=True)
                             rel = str(dest.relative_to(data)); pixh[rel] = before; C["files_written"] += 1; written[mod] += 1
+                            if us:                                    # read back from disk: everything outside the kept area must be black
+                                chk = pydicom.dcmread(dest)
+                                if not us_mask.masked_area_is_black(chk, keep): C["us_masked_area_not_black"] += 1
+                                if o.us_previews:
+                                    us_mask.write_png(qc_dir / nid / sd / f"{mod}_{i:04d}.png", chk); C["us_previews_written"] += 1
                             index_rows.append([rel, nid, int(s["x"]["new_set"]), mod, str(ds.get("SeriesDescription", "")), str(ds.get("StudyDate", "")),
                                                str(ds.get("StudyInstanceUID", "")), str(ds.get("SeriesInstanceUID", "")), str(ds.SOPInstanceUID),
                                                str(ds.get("Rows", "")), str(ds.get("Columns", "")), str(ds.get("InstanceNumber", ""))])
@@ -740,6 +804,14 @@ def run(o, progress=lambda *a: None, cancel=None):
                         except Cancelled: raise
                         except Exception as ex:
                             C["errors"] += 1; errors.append(f"{e['path'].name}: {type(ex).__name__}")
+                if us:
+                    v = (s["images"][0]["vet"] if s["images"] and o.keep_vet_descriptors else {})
+                    notes = list(s["reasons"]) + ([f"{s_notfound} image(s) not written: scan area not found"] if s_notfound else [])
+                    set_rows.append([nid, int(s["x"]["new_set"]), ";".join(f"{m}:{n}" for m, n in written.items()), sum(written.values()), s_frames, s["region"],
+                                     v.get("PatientSpeciesDescription", ""), v.get("PatientBreedDescription", ""), v.get("PatientSex", ""),
+                                     v.get("PatientSexNeutered", ""), v.get("PatientAge", ""), o.us_mask, ";".join(f"{m}:{n}" for m, n in s_methods.items()),
+                                     s_notfound, sum(1 for e in s["images"] if e["burned"]), "yes" if s["pass"] and sum(written.values()) else "no", "; ".join(notes)])
+                    ok_sets.append(s); continue
                 if xray:
                     v = (s["images"][0]["vet"] if s["images"] and o.keep_vet_descriptors else {})
                     set_rows.append([nid, int(s["x"]["new_set"]), ";".join(f"{m}:{n}" for m, n in written.items()), s["n_images"],
@@ -778,7 +850,7 @@ def run(o, progress=lambda *a: None, cancel=None):
             "deleting it breaks the link between batches (pseudonyms, date shifts, set numbers and UIDs).\n"
             "Share only the DEID_DATA folder, after review and sign-off.\n")
         merge_table(data / "deid_index.csv", IH, index_rows, lambda r: r[0])
-        merge_table(data / ("deid_xray.csv" if xray else "deid_sets.csv"), XH if xray else DH, set_rows, lambda r: f"{r[0]}|{r[1]}")
+        merge_table(data / ("deid_us.csv" if us else "deid_xray.csv" if xray else "deid_sets.csv"), UH if us else XH if xray else DH, set_rows, lambda r: f"{r[0]}|{r[1]}")
     # verify from disk with the same field rule and whole-word rule used for redaction
     bad_text = bad_pix = bad_removed = bad_meta = 0; sops, refs = set(), set(); setfor = {}
     rxs = {p["x"]["new_PatientID"]: (make_rx(p["tokens"]) if o.redact_text else None) for p in pats}
@@ -802,11 +874,12 @@ def run(o, progress=lambda *a: None, cancel=None):
     report = dict(tool="VAIDER-mask", version=VERSION, code_sha256=code_hash(), run_utc=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   operator=o.operator, reviewer_signoff=None, summary=summary, counters=C,
                   verification=dict(files_with_leftover_identifier_text=bad_text, files_with_removed_tags_still_present=bad_removed, changed_pixel_data=bad_pix,
-                                    unresolved_references=len(refs - sops - {new_uid(r) for r in src_refs - src_sops}), already_unresolved_in_source=len(src_refs - src_sops), file_meta_uid_mismatch=bad_meta, structure_sets_frame_mismatch_in_output=frame_bad),
+                                    unresolved_references=len(refs - sops - {new_uid(r) for r in src_refs - src_sops}), already_unresolved_in_source=len(src_refs - src_sops), file_meta_uid_mismatch=bad_meta, structure_sets_frame_mismatch_in_output=frame_bad,
+                                    **({"us_masked_area_not_black": C["us_masked_area_not_black"]} if us else {})),
                   options={k: v for k, v in asdict(o).items() if k not in ("src", "out", "crosswalk_dir", "operator", "ce_report")})
     (data / "run_report.json").write_text(json.dumps(report, indent=2))
     report["errors"] = errors[:20]
     v = report["verification"]
     report["ok"] = not any((v["file_meta_uid_mismatch"], v["files_with_leftover_identifier_text"], v["files_with_removed_tags_still_present"], v["changed_pixel_data"],
-                            v["unresolved_references"], v["structure_sets_frame_mismatch_in_output"], C["errors"]))
+                            v["unresolved_references"], v["structure_sets_frame_mismatch_in_output"], C["errors"], v.get("us_masked_area_not_black", 0)))
     return report
